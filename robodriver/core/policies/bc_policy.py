@@ -154,7 +154,10 @@ class BCPolicy(BasePolicy):
     响应格式::
 
         {
-            "actions": <ndarray (ACTION_HORIZON, N) float32>
+            "actions": <ndarray (ACTION_HORIZON, N) float32>,
+            # RTC enabled only:
+            "actions_normalized": <ndarray (ACTION_HORIZON, N) float32>,
+            "rtc": {"enabled": True, ...},
         }
     """
 
@@ -169,6 +172,8 @@ class BCPolicy(BasePolicy):
         api_key: Optional[str] = None,
         robot_type: Optional[str] = None,
         timeout: float = 15.0,
+        rtc_enabled: bool = False,
+        rtc_execution_horizon: int = 28,
     ):
         """初始化 BC 策略客户端
 
@@ -179,6 +184,8 @@ class BCPolicy(BasePolicy):
             api_key: 认证密钥（目前未使用，保留参数兼容性）
             robot_type: 机器人类型字符串，透传给 BCRobotUtil（目前未用于分支逻辑）
             timeout: WebSocket 连接超时（秒）
+            rtc_enabled: 是否启用客户端管理的 RTC action queue
+            rtc_execution_horizon: old trajectory 引导结束的 action index
         """
         self._host = host
         self._port = port
@@ -187,9 +194,15 @@ class BCPolicy(BasePolicy):
         self._robot_type = robot_type
         self.headers = headers
 
+        self.rtc_enabled = bool(rtc_enabled)
+        self.rtc_execution_horizon = int(rtc_execution_horizon)
+        if self.rtc_execution_horizon <= 0:
+            raise ValueError("rtc_execution_horizon must be positive")
+
         self._ws = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._connected = False
+        self._server_metadata: Dict[str, Any] = {}
 
     # ------------------------------------------------------------------ #
     #  连接管理
@@ -217,7 +230,25 @@ class BCPolicy(BasePolicy):
         # 读取服务器元数据（握手消息）
         metadata_raw = await self._ws.recv()
         metadata = _unpack(metadata_raw)
+        self._server_metadata = metadata
         logger.info(f"BC policy server metadata: {metadata}")
+
+        if self.rtc_enabled:
+            rtc_metadata = metadata.get("rtc") or {}
+            if not rtc_metadata.get("enabled"):
+                await self._ws.close()
+                self._ws = None
+                raise RuntimeError(
+                    "RTC was requested, but the policy server did not advertise RTC support. "
+                    "Start FlagScale with Serve_Pi_RTC.py --rtc-enabled."
+                )
+            protocol = rtc_metadata.get("protocol")
+            if protocol != "client_managed_normalized_action_queue_v1":
+                await self._ws.close()
+                self._ws = None
+                raise RuntimeError(
+                    f"Unsupported RTC server protocol: {protocol!r}"
+                )
 
     def _run(self, coro):
         return self._loop.run_until_complete(coro)
@@ -226,7 +257,7 @@ class BCPolicy(BasePolicy):
     #  BasePolicy 接口
     # ------------------------------------------------------------------ #
 
-    def infer(self, request_data: Dict) -> Dict:
+    def infer(self, request_data: Dict, rtc_context: Optional[Dict] = None) -> Dict:
         """执行推理
 
         Args:
@@ -238,10 +269,36 @@ class BCPolicy(BasePolicy):
                     "prompt": str,
                 }
 
+            rtc_context: RTC 开启后的请求上下文，包含归一化旧轨迹和预计推理延迟。
+                第一次推理没有旧轨迹时保持为 None。
+
         Returns:
-            {"actions": ndarray (ACTION_HORIZON, N) float32}
+            RTC 关闭时保持原来的 {"actions": ...}；RTC 开启时额外返回
+            actions_normalized、server_timing 和 rtc 元数据。
         """
         self._ensure_connected()
+
+        payload = dict(request_data)
+        if rtc_context is not None:
+            if not self.rtc_enabled:
+                raise RuntimeError("rtc_context was provided while RTC is disabled")
+
+            previous = np.asarray(rtc_context["prev_chunk_left_over"], dtype=np.float32)
+            if previous.ndim != 2 or previous.shape[0] == 0:
+                raise ValueError(
+                    "prev_chunk_left_over must have shape (remaining_steps, action_dim)"
+                )
+            inference_delay = int(rtc_context["inference_delay"])
+            if inference_delay < 0:
+                raise ValueError("inference_delay must be non-negative")
+
+            payload["rtc"] = {
+                "prev_chunk_left_over": previous,
+                "inference_delay": inference_delay,
+                "execution_horizon": int(
+                    rtc_context.get("execution_horizon", self.rtc_execution_horizon)
+                ),
+            }
 
         state_log = request_data.get("state", [])
         logger.debug(
@@ -249,7 +306,7 @@ class BCPolicy(BasePolicy):
             f"images={list(request_data.get('images', {}).keys())}"
         )
 
-        response = self._run(self._infer_async(request_data))
+        response = self._run(self._infer_async(payload))
 
         if "error" in response:
             raise RuntimeError(f"BC policy server error: {response['error']}")
@@ -260,7 +317,30 @@ class BCPolicy(BasePolicy):
         else:
             acts = np.asarray(all_actions[: self.ACTION_HORIZON])
         logger.debug(f"BC policy returned actions shape: {acts.shape}")
-        return {"actions": acts}
+
+        if not self.rtc_enabled:
+            return {"actions": acts}
+
+        if "actions_normalized" not in response:
+            raise RuntimeError(
+                "RTC server response is missing actions_normalized; normalized actions "
+                "are required for old trajectory guidance"
+            )
+        normalized = np.asarray(response["actions_normalized"], dtype=np.float32)
+        normalized = normalized[: len(acts)]
+        if normalized.shape != acts.shape:
+            raise RuntimeError(
+                f"RTC action shape mismatch: physical={acts.shape}, normalized={normalized.shape}"
+            )
+
+        result = {
+            "actions": acts,
+            "actions_normalized": normalized,
+        }
+        for key in ("server_timing", "rtc", "n_action_steps", "actual_steps", "action_fps"):
+            if key in response:
+                result[key] = response[key]
+        return result
 
     async def _infer_async(self, request_data: dict) -> dict:
         await self._ws.send(_pack(request_data))
@@ -269,7 +349,11 @@ class BCPolicy(BasePolicy):
 
     def reset(self) -> None:
         """重置策略状态（当前无需操作）"""
-        pass
+        return None
+
+    @property
+    def server_metadata(self) -> Dict[str, Any]:
+        return dict(self._server_metadata)
 
     def close(self) -> None:
         """关闭 WebSocket 连接"""

@@ -436,7 +436,11 @@ class Coordinator:
                     prompt=prompt,
                     fps=fps,
                     policy_type=policy_type,
-                    headers=policy_headers
+                    headers=policy_headers,
+                    rtc_enabled=bool(msg.get("rtc_enabled", False)),
+                    rtc_request_offset=int(msg.get("rtc_request_offset", 5)),
+                    rtc_execution_horizon=int(msg.get("rtc_execution_horizon", 28)),
+                    rtc_delay_window=int(msg.get("rtc_delay_window", 5)),
                 )
 
                 # 创建 inferencer

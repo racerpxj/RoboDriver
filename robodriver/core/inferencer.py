@@ -1,3 +1,5 @@
+import concurrent.futures
+import math
 import threading
 import time
 from dataclasses import dataclass, field
@@ -47,6 +49,12 @@ class InferenceConfig:
     max_iterations: int = -1  # -1表示无限循环
     fps: int = 30
     action_chunk_sleep: float = 0.03  # 动作块执行间隔
+
+    # BC RTC 参数。默认关闭时保持原有的同步 chunk 推理路径。
+    rtc_enabled: bool = False
+    rtc_request_offset: int = 5
+    rtc_execution_horizon: int = 28
+    rtc_delay_window: int = 5
 
     # Rerun 可视化
     use_rerun: bool = True
@@ -120,6 +128,8 @@ class Inferencer:
         if self.infer_cfg.policy_type == "bc":
             robot_type = self.infer_cfg.robot_type or getattr(self.robot, "robot_type", None)
             kwargs["robot_type"] = robot_type
+            kwargs["rtc_enabled"] = self.infer_cfg.rtc_enabled
+            kwargs["rtc_execution_horizon"] = self.infer_cfg.rtc_execution_horizon
 
         self.policy_client = create_policy(
             policy_type=self.infer_cfg.policy_type,
@@ -187,6 +197,11 @@ class Inferencer:
         if use_bc:
             from robodriver.core.policies.bc_policy import BCRobotUtil, format_image_for_bc
             logger.info("BC inference path: using BCRobotUtil for observation extraction")
+            if self.infer_cfg.rtc_enabled:
+                logger.info("BC RTC inference path enabled")
+                self._inference_loop_bc_rtc()
+                logger.info("Inference loop ended")
+                return
 
         while self.running:
             try:
@@ -233,6 +248,173 @@ class Inferencer:
 
         logger.info("Inference loop ended")
 
+    def _inference_loop_bc_rtc(self):
+        """Run BC inference concurrently with 30 Hz action execution.
+
+        The client owns both physical and normalized queues. After a configurable
+        number of actions from each replacement chunk, it snapshots the observation,
+        sends the unconsumed normalized old trajectory to FlagScale, and keeps
+        executing the old physical queue while inference is in flight.
+        """
+        cfg = self.infer_cfg
+        if cfg.fps <= 0:
+            raise ValueError("fps must be positive for RTC")
+        if cfg.rtc_request_offset <= 0:
+            raise ValueError("rtc_request_offset must be positive")
+        if cfg.rtc_delay_window <= 0:
+            raise ValueError("rtc_delay_window must be positive")
+
+        period = 1.0 / cfg.fps
+        executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="BCPolicyRTC"
+        )
+        pending = None
+        pending_estimated_delay = 0
+        request_cursor = 0
+        request_started = 0.0
+        latency_history = []
+        action_step = 0
+        chunk_id = 0
+        last_executed_action = None
+
+        try:
+            initial_observation = self._get_observation()
+            initial_started = time.monotonic()
+            initial_future = executor.submit(
+                self._infer_bc, initial_observation, cfg.prompt
+            )
+            initial_result = initial_future.result()
+            latency_history.append(time.monotonic() - initial_started)
+            queue = self._prepare_rtc_queue(initial_result, cursor=0)
+            actions_since_switch = 0
+            next_tick = time.monotonic()
+
+            logger.info(
+                "BC RTC initialized: chunk=%d, steps=%d, first_latency_ms=%.1f",
+                chunk_id,
+                len(queue["physical"]),
+                latency_history[-1] * 1000,
+            )
+
+            while self.running:
+                if pending is not None and pending.done():
+                    result = pending.result()
+                    measured_latency = time.monotonic() - request_started
+                    latency_history.append(measured_latency)
+                    actual_delay = queue["cursor"] - request_cursor
+                    replacement = self._prepare_rtc_queue(result, cursor=actual_delay)
+                    estimated_delay = pending_estimated_delay
+                    chunk_id += 1
+                    queue = replacement
+                    actions_since_switch = 0
+                    pending = None
+                    logger.info(
+                        "BC RTC switch: chunk=%d, estimated_delay=%d, "
+                        "actual_delay=%d, client_latency_ms=%.1f, remaining=%d",
+                        chunk_id,
+                        estimated_delay,
+                        actual_delay,
+                        measured_latency * 1000,
+                        len(queue["physical"]) - queue["cursor"],
+                    )
+
+                if 0 < cfg.max_iterations <= chunk_id:
+                    logger.info(f"Reached max iterations ({cfg.max_iterations})")
+                    break
+
+                if pending is None and actions_since_switch >= cfg.rtc_request_offset:
+                    previous = queue["normalized"][queue["cursor"] :].copy()
+                    estimated_delay = max(
+                        1,
+                        math.ceil(
+                            max(latency_history[-cfg.rtc_delay_window :]) * cfg.fps
+                        ),
+                    )
+                    if estimated_delay >= len(previous):
+                        raise RuntimeError(
+                            "RTC old action queue is too short for the estimated delay: "
+                            f"remaining={len(previous)}, estimated_delay={estimated_delay}"
+                        )
+
+                    observation = self._get_observation()
+                    state = np.asarray(last_executed_action, dtype=np.float32).copy()
+                    rtc_context = {
+                        "prev_chunk_left_over": previous,
+                        "inference_delay": estimated_delay,
+                        "execution_horizon": cfg.rtc_execution_horizon,
+                    }
+                    request_cursor = queue["cursor"]
+                    request_started = time.monotonic()
+                    pending = executor.submit(
+                        self._infer_bc,
+                        observation,
+                        cfg.prompt,
+                        state,
+                        rtc_context,
+                    )
+                    pending_estimated_delay = estimated_delay
+                    logger.info(
+                        "BC RTC request: chunk=%d, action_step=%d, estimated_delay=%d, "
+                        "old_leftover=%d",
+                        chunk_id + 1,
+                        action_step,
+                        estimated_delay,
+                        len(previous),
+                    )
+
+                if queue["cursor"] >= len(queue["physical"]):
+                    raise RuntimeError(
+                        "RTC action queue starved while waiting for policy inference"
+                    )
+
+                action = queue["physical"][queue["cursor"]].copy()
+                self._send_bc_action(action, action_step)
+                queue["cursor"] += 1
+                actions_since_switch += 1
+                last_executed_action = action
+                action_step += 1
+                self.iteration = chunk_id
+
+                next_tick += period
+                sleep_for = next_tick - time.monotonic()
+                if sleep_for > 0:
+                    time.sleep(sleep_for)
+                elif sleep_for < -period:
+                    logger.warning(
+                        "BC RTC control loop missed deadline by %.1f ms",
+                        -sleep_for * 1000,
+                    )
+                    next_tick = time.monotonic()
+        except Exception as e:
+            logger.error(f"BC RTC inference failed: {e}")
+            self.running = False
+        finally:
+            executor.shutdown(wait=True, cancel_futures=True)
+
+    @staticmethod
+    def _prepare_rtc_queue(result: dict, cursor: int) -> dict:
+        if result is None:
+            raise RuntimeError("RTC policy inference returned no result")
+        physical = np.asarray(result.get("actions"), dtype=np.float32)
+        normalized = np.asarray(result.get("actions_normalized"), dtype=np.float32)
+        if (
+            physical.ndim != 2
+            or normalized.ndim != 2
+            or physical.shape != normalized.shape
+        ):
+            raise RuntimeError(
+                f"Invalid RTC chunks: physical={physical.shape}, normalized={normalized.shape}"
+            )
+        if cursor < 0 or cursor >= len(physical):
+            raise RuntimeError(
+                f"RTC inference delay {cursor} exhausts the {len(physical)}-step chunk"
+            )
+        return {
+            "physical": physical,
+            "normalized": normalized,
+            "cursor": int(cursor),
+        }
+
     def _get_observation(self) -> dict:
         """获取观察数据"""
         if self.daemon is not None:
@@ -240,7 +422,13 @@ class Inferencer:
         else:
             return self.robot.get_observation()
 
-    def _infer_bc(self, observation: dict, prompt: str) -> Optional[dict]:
+    def _infer_bc(
+        self,
+        observation: dict,
+        prompt: str,
+        state_override: Optional[np.ndarray] = None,
+        rtc_context: Optional[dict] = None,
+    ) -> Optional[dict]:
         """BC 路径推理
 
         从原始观察中提取图像和状态，按 FlagScale 服务器期望的格式构造请求：
@@ -269,7 +457,10 @@ class Inferencer:
         from robodriver.core.policies.bc_policy import BCRobotUtil
 
         try:
-            state = BCRobotUtil.extract_state(observation)
+            if state_override is None:
+                state = BCRobotUtil.extract_state(observation)
+            else:
+                state = np.asarray(state_override, dtype=np.float32)
             logger.debug(f"BC state shape: {state.shape}, values: {state}")
 
             # 图像键映射：obs key → FlagScale 相机名
@@ -337,7 +528,7 @@ class Inferencer:
                 "prompt": prompt,
             }
 
-            return self.policy_client.infer(request_data)
+            return self.policy_client.infer(request_data, rtc_context=rtc_context)
         except Exception as e:
             logger.error(f"BC policy inference failed: {e}")
             return None
@@ -357,8 +548,6 @@ class Inferencer:
             logger.warning("Received None action dict (BC)")
             return
 
-        from robodriver.core.policies.bc_policy import BCRobotUtil
-
         actions = action_dict.get("actions")
         if actions is None:
             logger.warning("No 'actions' key in BC response dict")
@@ -371,7 +560,6 @@ class Inferencer:
         if actions.ndim == 1:
             actions = actions.reshape(1, -1)
 
-        action_features = self.robot.action_features
         chunk_size = min(actions.shape[0], self.policy_client.ACTION_HORIZON)
         logger.info(f"BC: executing action chunk with {chunk_size} steps")
 
@@ -379,18 +567,21 @@ class Inferencer:
             if not self.running:
                 logger.info("Stop signal received, aborting BC action chunk execution")
                 break
-
-            action_dict_step = BCRobotUtil.zip_action(actions[i], action_features)
-            logger.debug(f"BC action step {i}: {action_dict_step}")
-
-            # 记录到 rerun
-            if self.infer_cfg.use_rerun:
-                self._log_action_to_rerun(action_dict_step, step + i)
-
-            if action_dict_step:
-                self.robot.send_action(action_dict_step)
-
+            self._send_bc_action(actions[i], step + i)
             time.sleep(self.infer_cfg.action_chunk_sleep)
+
+    def _send_bc_action(self, action: np.ndarray, step: int):
+        """Send one BC action to the robot without sleeping."""
+        from robodriver.core.policies.bc_policy import BCRobotUtil
+
+        action_dict_step = BCRobotUtil.zip_action(action, self.robot.action_features)
+        logger.debug(f"BC action step {step}: {action_dict_step}")
+
+        if self.infer_cfg.use_rerun:
+            self._log_action_to_rerun(action_dict_step, step)
+
+        if action_dict_step:
+            self.robot.send_action(action_dict_step)
 
     def _infer(self, observation_frame: dict) -> Optional[dict]:
         """执行推理"""
