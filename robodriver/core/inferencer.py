@@ -28,10 +28,10 @@ logger = logging_mp.get_logger(__name__)
 class InferenceConfig:
     """推理配置"""
     # Policy server 配置
-    policy_host: str = "localhost"
-    policy_port: int = 8087
-    policy_path: str = "/inference"
-    headers: dict[str] | None = None
+    policy_host: str = "127.0.0.1"
+    policy_port: int = 8081
+    policy_path: str = ""
+    headers: dict[str, str] | None = None
     api_key: Optional[str] = None
 
     # 推理服务类型: "flagscale" (默认), "openpi", 或 "bc"
@@ -291,9 +291,15 @@ class Inferencer:
                 img = np.asarray(img)
 
                 # ===================== pi05 端侧 resize 开始 =====================
-                # # uint8 → float32 [0, 1]
-                if img.dtype == np.uint8:
-                    img = img.astype(np.float32) / 255.0
+                # 8081/OpenPI 协议边界固定使用 uint8 [0,255]；客户端不除以 255。
+                if np.issubdtype(img.dtype, np.floating):
+                    if not np.isfinite(img).all():
+                        raise ValueError(f"BC: image '{obs_key}' contains NaN or Inf")
+                    if img.size and float(img.max()) <= 1.0:
+                        img = img * 255.0
+                    img = np.clip(img, 0, 255).astype(np.uint8)
+                elif img.dtype != np.uint8:
+                    img = np.clip(img, 0, 255).astype(np.uint8)
                 # letterbox resize 到 224x224（保持宽高比，黑边填充），与模型内部 resize_with_pad_torch 逻辑一致
                 target_h, target_w = 224, 224
                 cur_h, cur_w = img.shape[:2]
@@ -304,10 +310,10 @@ class Inferencer:
                 # 黑边填充到 224x224
                 pad_top  = (target_h - new_h) // 2
                 pad_left = (target_w - new_w) // 2
-                padded = np.zeros((target_h, target_w, img.shape[2]), dtype=np.float32)
+                padded = np.zeros((target_h, target_w, img.shape[2]), dtype=np.uint8)
                 padded[pad_top:pad_top + new_h, pad_left:pad_left + new_w] = resized
-                chw = np.transpose(padded, (2, 0, 1))  # HWC → CHW (C, H, W)
-                images[cam_name] = [chw[0].tolist(), chw[1].tolist(), chw[2].tolist()]
+                chw = np.ascontiguousarray(np.transpose(padded, (2, 0, 1)))
+                images[cam_name] = chw
                 # ===================== pi05 端侧 resize 结束 =====================
 
                 # ===================== GR00T 端侧 resize 开始 =====================

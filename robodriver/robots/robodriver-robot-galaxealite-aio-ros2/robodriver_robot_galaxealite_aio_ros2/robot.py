@@ -41,12 +41,12 @@ class GALAXEALITEAIORos2Robot(Robot):
         # if not rclpy.ok():
         #     rclpy.init()
         self.robot_ros2_node = GALAXEALITEAIORos2RobotNode()  # 创建节点实例
-        # self.ros_spin_thread = threading.Thread(
-        #     target=ros_spin_thread, 
-        #     args=(self.robot_ros2_node,), 
-        #     daemon=True
-        # )
-        # self.ros_spin_thread.start()
+        self.ros_spin_thread = threading.Thread(
+            target=rclpy.spin,
+            args=(self.robot_ros2_node,),
+            daemon=True,
+        )
+        self.ros_spin_thread.start()
 
         self.connected = False
         self.logs = {}
@@ -104,16 +104,11 @@ class GALAXEALITEAIORos2Robot(Robot):
                 "等待摄像头图像超时",
             ),
             (
-                lambda: all(
-                    any(name in key for key in self.robot_ros2_node.recv_leader)
-                    for name in self.leader_motors
-                ),
-                lambda: [
-                    name
-                    for name in self.leader_motors
-                    if not any(name in key for key in self.robot_ros2_node.recv_leader)
-                ],
-                "等待主臂关节角度超时",
+                # Standalone inference has no teleoperator publishing leader targets.
+                # Robot feedback and cameras are sufficient to establish the connection.
+                lambda: True,
+                lambda: [],
+                "",
             ),
             (
                 lambda: all(
@@ -352,8 +347,9 @@ class GALAXEALITEAIORos2Robot(Robot):
             raise DeviceNotConnectedError(
                 "robot is not connected. You need to run `robot.connect()` before disconnecting."
             )
-        if hasattr(self, "ros_node"):
-            self.robot_ros2_node.destroy()
+        self.robot_ros2_node.destroy()
+        if hasattr(self, "ros_spin_thread"):
+            self.ros_spin_thread.join(timeout=2.0)
         if rclpy.ok():
             rclpy.shutdown()
 

@@ -419,9 +419,14 @@ class Coordinator:
                     else:
                         logger.warning(f"Could not parse data_channel URL: {data_channel['url']}")
 
-                # 策略类型：支持 "flagscale"（默认）、"openpi"、"bc"
-                # "bc" 使用 bc_robodriver 风格的推理路径（直接观察提取 + msgpack WebSocket）
-                policy_type = msg.get("policy_type", "bc")
+                # 本机 HMI 推理固定使用 BCPolicy 直连本机 OpenPI 服务。
+                # RoboDriver-Server 只传递开始/停止控制命令，不转发图像或动作。
+                # 忽略网页任务中可能残留的 8087/远端 data_channel 配置。
+                policy_type = "bc"
+                policy_host = "127.0.0.1"
+                policy_port = 8081
+                policy_path = ""
+                policy_headers = None
 
                 logger.info(
                     f"Starting inference: policy_type={policy_type}, "

@@ -44,12 +44,19 @@ def _unpack(data):
 
 
 def format_image_for_bc(img: np.ndarray) -> np.ndarray:
-    """将图像从 (H, W, C) uint8 转换为 (C, H, W) float32，并 resize 到 224x224."""
+    """将图像 resize 到 224x224，并以 (C, H, W) uint8 [0,255] 返回。"""
     import cv2
+    img = np.asarray(img)
+    if np.issubdtype(img.dtype, np.floating):
+        if not np.isfinite(img).all():
+            raise ValueError("Image contains NaN or Inf")
+        if img.size and float(img.max()) <= 1.0:
+            img = img * 255.0
+        img = np.clip(img, 0, 255).astype(np.uint8)
+    elif img.dtype != np.uint8:
+        img = np.clip(img, 0, 255).astype(np.uint8)
     img = cv2.resize(img, (224, 224), interpolation=cv2.INTER_LINEAR)
-    img = np.transpose(img, (2, 0, 1))
-    img = img.astype(np.float32) / 255.0
-    return img
+    return np.ascontiguousarray(np.transpose(img, (2, 0, 1)))
 
 
 class BCRobotUtil:
@@ -142,10 +149,10 @@ class BCPolicy(BasePolicy):
 
         {
             "images": {
-                "top_left": <ndarray (C, H, W) float32>,
-                "top_right": <ndarray (C, H, W) float32>,
-                "wrist_left": <ndarray (C, H, W) float32>,
-                "wrist_right": <ndarray (C, H, W) float32>,
+                "top_left": <ndarray (C, H, W) uint8>,
+                "top_right": <ndarray (C, H, W) uint8>,
+                "wrist_left": <ndarray (C, H, W) uint8>,
+                "wrist_right": <ndarray (C, H, W) uint8>,
             },
             "state": <ndarray (N,) float32>,
             "prompt": "<task description>",

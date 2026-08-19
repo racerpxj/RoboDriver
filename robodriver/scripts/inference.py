@@ -13,6 +13,7 @@ from typing import List
 
 import logging_mp
 import rerun as rr
+import rclpy
 
 from robodriver.core.inferencer import InferenceConfig, Inferencer
 from lerobot.robots.config import RobotConfig
@@ -95,6 +96,8 @@ def inference(cfg: InferenceScriptConfig):
     finally:
         # 确保停止推理
         inferencer.stop()
+        if robot.is_connected:
+            robot.disconnect()
         logger.info("Inference complete")
 
 
@@ -104,7 +107,13 @@ def main():
     register_third_party_devices()
     logger.info(f"Registered robot types: {list(RobotConfig._choice_registry.keys())}")
 
-    inference()
+    if not rclpy.ok():
+        rclpy.init()
+    try:
+        inference()
+    finally:
+        if rclpy.ok():
+            rclpy.shutdown()
 
 if __name__ == "__main__":
     main()
